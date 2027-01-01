@@ -91,6 +91,8 @@ def main() -> None:
             f"{PLAN_URL}"
         )
         send_ntfy("Hotel Vacancy Alert", msg)
+                open("vacancy_found.flag", "w", encoding="utf-8").write("1")
+
         print("NOTIFIED:", found)
     else:
         print("No availability in next 43 days.")
