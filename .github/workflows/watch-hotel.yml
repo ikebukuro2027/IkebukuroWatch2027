@@ -3,7 +3,16 @@ name: Watch Hotel Vacancy
 on:
   schedule:
     - cron: "*/6 * * * *"
+    - cron: "0 15 * * *"
   workflow_dispatch:
+
+concurrency:
+  group: watch-hotel-vacancy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
   check:
@@ -15,6 +24,95 @@ jobs:
           python-version: "3.11"
       - run: pip install playwright requests
       - run: playwright install --with-deps chromium
-      - env:
+
+      - name: Run watch_hotel.py
+        env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-        run: python watch_hotel.py
+        run: |
+          rm -f vacancy_found.flag daily_status.txt
+          python watch_hotel.py
+          if [ -f vacancy_found.flag ]; then
+            echo "found=1" > daily_status.txt
+          else
+            echo "found=0" > daily_status.txt
+          fi
+
+      - name: Upload daily status artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vacancy-status-${{ github.run_id }}
+          path: daily_status.txt
+          retention-days: 2
+          if-no-files-found: ignore
+
+      - name: Send SORRY NO VACANCY at UTC 15:00 if no vacancy today
+        if: github.event.schedule == '0 15 * * *'
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          REPO: ${{ github.repository }}
+          TOKEN: ${{ github.token }}
+        run: |
+          python - <<'EOF'
+          import datetime
+          import io
+          import os
+          import zipfile
+          import requests
+
+          today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+          repo = os.environ["REPO"]
+          token = os.environ["TOKEN"]
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+          }
+
+          runs_url = f"https://api.github.com/repos/{repo}/actions/runs"
+          r = requests.get(
+              runs_url,
+              headers=headers,
+              params={"created": f">={today}T00:00:00Z", "per_page": 100},
+              timeout=30,
+          )
+          r.raise_for_status()
+          runs = r.json().get("workflow_runs", [])
+
+          found_any = False
+          for run in runs:
+              run_id = run["id"]
+              arts_url = f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/artifacts"
+              ar = requests.get(arts_url, headers=headers, timeout=30)
+              if ar.status_code != 200:
+                  continue
+              for art in ar.json().get("artifacts", []):
+                  if art.get("expired"):
+                      continue
+                  dl_url = art["archive_download_url"]
+                  zr = requests.get(dl_url, headers=headers, allow_redirects=True, timeout=30)
+                  if zr.status_code != 200:
+                      continue
+                  try:
+                      with zipfile.ZipFile(io.BytesIO(zr.content)) as zf:
+                          for name in zf.namelist():
+                              data = zf.read(name)
+                              if b"found=1" in data:
+                                  found_any = True
+                                  break
+                  except zipfile.BadZipFile:
+                      if b"found=1" in zr.content:
+                          found_any = True
+                  if found_any:
+                      break
+              if found_any:
+                  break
+
+          topic = os.environ.get("NTFY_TOPIC", "")
+          if (not found_any) and topic:
+              pr = requests.post(
+                  f"https://ntfy.sh/{topic}",
+                  data="SORRY NO VACANCY".encode("utf-8"),
+                  timeout=15,
+              )
+              pr.raise_for_status()
+          EOF
