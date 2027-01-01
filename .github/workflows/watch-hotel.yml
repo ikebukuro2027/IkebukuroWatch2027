@@ -28,6 +28,7 @@ jobs:
       - name: Run watch_hotel.py
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          PLAN_URL: ${{ secrets.PLAN_URL }}
         run: |
           rm -f vacancy_found.flag daily_status.txt
           python watch_hotel.py
@@ -46,7 +47,7 @@ jobs:
           retention-days: 2
           if-no-files-found: ignore
 
-      - name: Send SORRY NO VACANCY at UTC 15:00 if no vacancy today
+      - name: Send SORRY NO VACANCY at JST 0:00 (UTC 15:00) if no vacancy today
         if: github.event.schedule == '0 15 * * *'
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
@@ -60,7 +61,13 @@ jobs:
           import zipfile
           import requests
 
-          today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+          jst = datetime.timezone(datetime.timedelta(hours=9))
+          now_jst = datetime.datetime.now(jst)
+          jst_start_utc = now_jst.replace(
+              hour=0, minute=0, second=0, microsecond=0
+          ).astimezone(datetime.timezone.utc)
+          jst_today_str = now_jst.strftime("%Y-%m-%d")
+
           repo = os.environ["REPO"]
           token = os.environ["TOKEN"]
           headers = {
@@ -69,41 +76,91 @@ jobs:
           }
 
           runs_url = f"https://api.github.com/repos/{repo}/actions/runs"
-          r = requests.get(
-              runs_url,
-              headers=headers,
-              params={"created": f">={today}T00:00:00Z", "per_page": 100},
-              timeout=30,
-          )
-          r.raise_for_status()
-          runs = r.json().get("workflow_runs", [])
+          all_runs = []
+          page = 1
+          created_filter = jst_start_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          # 1. 100件超でも全件取得するページネーション
+          while True:
+              r = requests.get(
+                  runs_url,
+                  headers=headers,
+                  params={
+                      "created": f">={created_filter}",
+                      "per_page": 100,
+                      "page": page,
+                  },
+                  timeout=30,
+              )
+              r.raise_for_status()
+              data = r.json()
+              runs = data.get("workflow_runs", [])
+              if not runs:
+                  break
+              all_runs.extend(runs)
+              if len(runs) < 100:
+                  break
+              page += 1
+              if page > 50:
+                  break
 
           found_any = False
-          for run in runs:
+          for run in all_runs:
+              # 2. 履歴を日本時間（JST）の日付で厳密に集計
+              created_raw = run.get("created_at", "")
+              try:
+                  created_dt = datetime.datetime.fromisoformat(
+                      created_raw.replace("Z", "+00:00")
+                  )
+                  if created_dt.astimezone(jst).strftime("%Y-%m-%d") != jst_today_str:
+                      continue
+              except ValueError:
+                  continue
+
               run_id = run["id"]
               arts_url = f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/artifacts"
-              ar = requests.get(arts_url, headers=headers, timeout=30)
-              if ar.status_code != 200:
-                  continue
-              for art in ar.json().get("artifacts", []):
-                  if art.get("expired"):
-                      continue
-                  dl_url = art["archive_download_url"]
-                  zr = requests.get(dl_url, headers=headers, allow_redirects=True, timeout=30)
-                  if zr.status_code != 200:
-                      continue
-                  try:
-                      with zipfile.ZipFile(io.BytesIO(zr.content)) as zf:
-                          for name in zf.namelist():
-                              data = zf.read(name)
-                              if b"found=1" in data:
-                                  found_any = True
-                                  break
-                  except zipfile.BadZipFile:
-                      if b"found=1" in zr.content:
-                          found_any = True
-                  if found_any:
+              art_page = 1
+              while True:
+                  ar = requests.get(
+                      arts_url,
+                      headers=headers,
+                      params={"per_page": 100, "page": art_page},
+                      timeout=30,
+                  )
+                  if ar.status_code != 200:
                       break
+                  artifacts = ar.json().get("artifacts", [])
+                  if not artifacts:
+                      break
+
+                  for art in artifacts:
+                      if art.get("expired"):
+                          continue
+                      dl_url = art["archive_download_url"]
+                      zr = requests.get(
+                          dl_url,
+                          headers=headers,
+                          allow_redirects=True,
+                          timeout=30,
+                      )
+                      if zr.status_code != 200:
+                          continue
+                      try:
+                          with zipfile.ZipFile(io.BytesIO(zr.content)) as zf:
+                              for name in zf.namelist():
+                                  if b"found=1" in zf.read(name):
+                                      found_any = True
+                                      break
+                      except zipfile.BadZipFile:
+                          if b"found=1" in zr.content:
+                              found_any = True
+                      if found_any:
+                          break
+
+                  if found_any or len(artifacts) < 100:
+                      break
+                  art_page += 1
+
               if found_any:
                   break
 
